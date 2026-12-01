@@ -1,9 +1,26 @@
+"""Chương trình trình diễn trực quan thuật toán DQN (PyTorch) trên giao diện Pygame.
+
+Tính năng:
+- Khởi tạo môi trường EVChargingEnv với obs_type="box" và render_mode="human".
+- Tự động nạp trọng số đã huấn luyện từ models/dqn_{scenario}_seed42.pth.
+- Điều khiển xe điện tự động bằng chính sách khai thác tham lam (eval_mode=True).
+- Tạm nghỉ giữa mỗi bước đi (mặc định 0.35s) kết hợp vòng lặp sự kiện Pygame 30 FPS
+  giúp quan sát trực quan và tránh treo cửa sổ.
+- Phím tắt điều khiển:
+    [1 - 8] : Chuyển nhanh kịch bản C01-C08 và tự động nạp model tương ứng.
+    [R]     : Chạy lại episode hiện tại từ đầu.
+    [Esc] hoặc nút đóng cửa sổ : Thoát an toàn.
+"""
+
+from __future__ import annotations
+
 import argparse
 import os
 import sys
 import time
 from typing import Any
 
+# Đảm bảo đường dẫn import hoạt động từ mọi thư mục thực thi
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
@@ -11,116 +28,207 @@ if ROOT_DIR not in sys.path:
 import pygame
 
 from agents.dqn_pytorch import DQNAgent
-from agents.random_agent import RandomAgent
-import config
+from config import ACTION_NAMES, MAP_CONFIGS
 from env.ev_charging_env import EVChargingEnv
-
-ALL_SCENARIOS = [f"C0{i}" for i in range(1, 9)]
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Demo trực quan DQN & Random Policy trên giao diện Pygame.")
-    parser.add_argument("--scenario", type=str, default="C03", choices=ALL_SCENARIOS)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--agent", type=str, default="dqn", choices=["dqn", "random"])
-    parser.add_argument("--map", type=str, default="default_10x10", choices=list(config.MAP_CONFIGS.keys()))
-    parser.add_argument("--delay", type=float, default=0.35)
-    parser.add_argument("--models-dir", type=str, default="models")
+    """Xử lý tham số dòng lệnh."""
+    parser = argparse.ArgumentParser(
+        description="Trình diễn trực quan tác tử DQN trên môi trường EVChargingEnv."
+    )
+    parser.add_argument(
+        "--scenario",
+        type=str.upper,
+        default="C03",
+        choices=[f"C0{i}" for i in range(1, 9)],
+        help="Mã kịch bản trình diễn (C01 đến C08, mặc định: C03).",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.35,
+        help="Thời gian nghỉ giữa mỗi bước tính bằng giây (mặc định: 0.35).",
+    )
+    parser.add_argument(
+        "--map",
+        type=str,
+        default="default_10x10",
+        choices=list(MAP_CONFIGS.keys()),
+        help="Tên bản đồ mô phỏng (mặc định: default_10x10).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Seed của model cần nạp (mặc định: 42).",
+    )
     return parser.parse_args()
 
 
-def load_or_train_dqn_agent(map_name: str, scenario_id: str, seed: int, models_dir: str) -> DQNAgent:
-    agent = DQNAgent(action_dim=config.NUM_ACTIONS, seed=seed)
-    specific_path = os.path.join(models_dir, f"dqn_weights_{scenario_id}_seed{seed}.pth")
-    default_path = os.path.join(models_dir, "dqn_weights.pth")
+def load_dqn_model(agent: DQNAgent, scenario_id: str, seed: int = 42) -> bool:
+    """Nạp trọng số .pth của kịch bản tương ứng vào DQNAgent.
 
-    if map_name == "default_10x10" and os.path.isfile(specific_path):
-        agent.load(specific_path)
-        print(f"[MODEL] Đã nạp trọng số DQN: {specific_path}")
-        return agent
+    Trả về True nếu nạp thành công, False nếu chưa có tệp model (không làm crash).
+    """
+    rel_path = os.path.join("models", f"dqn_{scenario_id}_seed{seed}.pth")
+    abs_path = os.path.join(ROOT_DIR, rel_path)
 
-    if map_name == "default_10x10" and os.path.isfile(default_path):
-        agent.load(default_path)
-        print(f"[MODEL] Đã nạp trọng số DQN mặc định: {default_path}")
-        return agent
+    if not os.path.isfile(abs_path):
+        print("\n" + "!" * 72)
+        print(f"[THÔNG BÁO] Chưa tìm thấy file model cho kịch bản {scenario_id}: {rel_path}")
+        print("Hãy huấn luyện model trước bằng lệnh:")
+        print(f"    python scripts/train_dqn.py --scenario {scenario_id} --seed {seed}")
+        print("Nhấn phím [1-8] để chuyển sang kịch bản khác hoặc [Esc] để thoát.")
+        print("!" * 72)
+        return False
 
+    agent.load(abs_path)
+    print(f"\n[OK] Đã nạp trọng số DQN từ: {rel_path}")
+    return True
+
+
+def build_scenario_keymap() -> dict[int, str]:
+    """Tạo bảng ánh xạ phím số 1-8 (bao gồm hàng phím số và Numpad) sang mã C01-C08."""
+    keymap: dict[int, str] = {}
+    for i in range(1, 9):
+        scenario_id = f"C0{i}"
+        main_key = getattr(pygame, f"K_{i}", None)
+        kp_key = getattr(pygame, f"K_KP{i}", None)
+        if main_key is not None:
+            keymap[main_key] = scenario_id
+        if kp_key is not None:
+            keymap[kp_key] = scenario_id
+    return keymap
+
+
+def reset_demo_episode(
+    env: EVChargingEnv,
+    scenario_id: str,
+    model_loaded: bool,
+    seed: int | None = None,
+) -> tuple[Any, dict[str, Any], float, bool, float]:
+    """Đặt lại episode cho kịch bản hiện tại và cập nhật trạng thái hiển thị."""
+    obs, info = env.reset(seed=seed, options={"scenario": scenario_id})
+    if not model_loaded:
+        env.status = f"Chưa có model {scenario_id} (cần train)"
+        env.render()
+
+    print(f"\n--- Bắt đầu trình diễn kịch bản {scenario_id} | Trạng thái đầu: {obs.round(3).tolist()} ---")
+    return obs, info, 0.0, False, time.perf_counter()
+
+
+def print_episode_summary(scenario_id: str, info: dict[str, Any], total_reward: float) -> None:
+    """In tóm tắt kết quả sau khi episode kết thúc."""
+    status_text = "THÀNH CÔNG" if info["is_success"] else "THẤT BẠI"
     print(
-        f"[WARNING] Không tìm thấy file trọng số DQN (.pth) cho kịch bản {scenario_id} ({map_name}). "
-        f"Vui lòng chạy lệnh: python scripts/train_dqn.py --scenario {scenario_id} trước."
+        f"-> Kết thúc {scenario_id}: [{status_text}] | "
+        f"Loại sạc: {info['charged_type'] or 'Không'} | "
+        f"Tổng bước: {info['step_count']} | "
+        f"Tổng reward: {total_reward:.1f} | "
+        f"Va chạm: {info['collision_attempts']}"
     )
-    sys.exit(1)
+    print("   (Nhấn [R] để chạy lại, [1-8] để đổi kịch bản, [Esc] để thoát)")
 
 
 def main() -> None:
+    """Điểm khởi chạy chương trình trình diễn trực quan DQN."""
     args = parse_args()
-    current_scenario = args.scenario.upper()
-    agent_mode = args.agent
-    step_delay = max(0.05, args.delay)
-    episode_idx = 0
+    step_delay = max(0.0, float(args.delay))
+    current_scenario = args.scenario
+    seed = args.seed
 
-    env = EVChargingEnv(map_name=args.map, obs_type="box", render_mode="human")
-    dqn_agent = load_or_train_dqn_agent(args.map, current_scenario, args.seed, args.models_dir)
-    random_agent = RandomAgent(action_space=config.NUM_ACTIONS, seed=args.seed)
+    print("=" * 72)
+    print("TRÌNH DIỄN TRỰC QUAN THUẬT TOÁN DQN (PYTORCH) - EV CHARGING STATION")
+    print("=" * 72)
+    print(f"Kịch bản ban đầu : {current_scenario}")
+    print(f"Bản đồ           : {args.map}")
+    print(f"Độ trễ mỗi bước  : {step_delay:.2f}s")
+    print("Phím điều khiển  : [1-8] Đổi kịch bản | [R] Chạy lại | [Esc] Thoát")
+    print("=" * 72)
 
-    def reset_episode(reload_model: bool = False) -> Any:
-        nonlocal dqn_agent, episode_idx
-        episode_idx += 1
-        if reload_model:
-            dqn_agent = load_or_train_dqn_agent(args.map, current_scenario, args.seed, args.models_dir)
-        obs, _ = env.reset(seed=args.seed * 1000 + episode_idx, options={"scenario": current_scenario})
-        algo_label = "DQN" if agent_mode == "dqn" else "Random Policy"
-        pygame.display.set_caption(f"EV Charging Demo | {algo_label} | Kịch bản {current_scenario} | Delay {step_delay:.2f}s")
-        return obs
+    env = EVChargingEnv(
+        map_name=args.map,
+        obs_type="box",
+        render_mode="human",
+    )
 
-    scenario_keys = {
-        pygame.K_1: "C01", pygame.K_2: "C02", pygame.K_3: "C03", pygame.K_4: "C04",
-        pygame.K_5: "C05", pygame.K_6: "C06", pygame.K_7: "C07", pygame.K_8: "C08",
-    }
-
-    obs = reset_episode(reload_model=False)
-    paused = False
-    running = True
-    last_step_time = time.perf_counter()
+    state_dim = int(env.observation_space.shape[0])
+    agent = DQNAgent(state_dim=state_dim, action_space=env.action_space.n, seed=seed)
+    scenario_keymap = build_scenario_keymap()
+    clock = pygame.time.Clock()
 
     try:
+        model_loaded = load_dqn_model(agent, current_scenario, seed=seed)
+        obs, info, total_reward, done, last_step_time = reset_demo_episode(
+            env, current_scenario, model_loaded, seed=seed
+        )
+
+        running = True
         while running:
+            rendered_this_frame = False
+
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
-                elif event.type == pygame.KEYDOWN:
+                    break
+
+                if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
                         running = False
-                    elif event.key == pygame.K_r:
-                        obs = reset_episode(reload_model=False)
-                        paused = False
-                    elif event.key == pygame.K_SPACE:
-                        if env.terminated or env.truncated:
-                            obs = reset_episode(reload_model=False)
-                            paused = False
-                        else:
-                            paused = not paused
-                    elif event.key == pygame.K_TAB:
-                        agent_mode = "random" if agent_mode == "dqn" else "dqn"
-                        obs = reset_episode(reload_model=False)
-                        paused = False
-                    elif event.key in scenario_keys:
-                        current_scenario = scenario_keys[event.key]
-                        obs = reset_episode(reload_model=True)
-                        paused = False
-                    elif event.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
-                        step_delay = max(0.05, step_delay - 0.05)
-                    elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
-                        step_delay = min(1.50, step_delay + 0.05)
+                        break
+
+                    if event.key == pygame.K_r:
+                        obs, info, total_reward, done, last_step_time = reset_demo_episode(
+                            env, current_scenario, model_loaded
+                        )
+                        rendered_this_frame = True
+                        continue
+
+                    if event.key in scenario_keymap:
+                        new_scenario = scenario_keymap[event.key]
+                        current_scenario = new_scenario
+                        model_loaded = load_dqn_model(agent, current_scenario, seed=seed)
+                        obs, info, total_reward, done, last_step_time = reset_demo_episode(
+                            env, current_scenario, model_loaded
+                        )
+                        rendered_this_frame = True
+                        continue
+
+            if not running:
+                break
 
             now = time.perf_counter()
-            if not paused and not (env.terminated or env.truncated) and (now - last_step_time >= step_delay):
-                active_agent = dqn_agent if agent_mode == "dqn" else random_agent
-                action = active_agent.select_action(obs, eval_mode=True)
+            if model_loaded and not done and (now - last_step_time >= step_delay):
+                action = agent.select_action(obs, eval_mode=True)
                 obs, reward, terminated, truncated, info = env.step(action)
-                last_step_time = now
-            env.render()
+                rendered_this_frame = True
+                total_reward += reward
+                done = terminated or truncated
+                last_step_time = time.perf_counter()
+
+                action_label = ACTION_NAMES.get(action, str(action))
+                print(
+                    f"  Bước {info['step_count']:2d} | {action_label:<14} | "
+                    f"Reward: {reward:6.1f} | Tổng: {total_reward:6.1f}"
+                )
+
+                if done:
+                    print_episode_summary(current_scenario, info, total_reward)
+
+            if not rendered_this_frame:
+                frame_start = time.perf_counter()
+                env.render()
+                if time.perf_counter() - frame_start < 0.02:
+                    clock.tick(30)
+
+    except KeyboardInterrupt:
+        print("\nĐã dừng trình diễn theo yêu cầu người dùng.")
     finally:
         env.close()
+        if pygame.get_init():
+            pygame.quit()
+        print("Đã đóng cửa sổ Pygame an toàn.")
 
 
 if __name__ == "__main__":
