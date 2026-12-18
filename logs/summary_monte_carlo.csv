@@ -1,0 +1,2 @@
+scenario_id,num_seeds,sr_mean,sr_std,steps_mean,steps_std,all_steps_mean,reward_mean,reward_std,coll_mean,coll_std,time_mean,time_std,fast_rate_mean,normal_rate_mean
+C06,5,41.8,3.3105890714493698,4.474224433033805,0.5629604153475283,13.578,-267.39,240.56012845024836,2.394,2.425923329373787,0.8881339400002617,0.051474481348509064,26.4,15.4
